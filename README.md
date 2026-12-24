@@ -1,64 +1,59 @@
 (()=>{
 'use strict';
-const LIB='https://cdn.jsdelivr.net/npm/@gradio/client@1/+esm';
-const SHAPE=['tencent/Hunyuan3D-2.1','tencent/Hunyuan3D-2'];
-const IMAGE='black-forest-labs/FLUX.1-schnell';
-let lib=null;
-async function call(space,endpoint,values,token){
- lib=lib||await import(LIB);
- const app=await lib.Client.connect(space,token?{hf_token:token,token}:{});
- const info=await app.view_api();
- const ep=info.named_endpoints[endpoint];
- if(!ep)throw new Error('O servidor '+space+' mudou e precisa de atualização.');
- const args={};
- for(const p of ep.parameters)if(p.parameter_name in values)args[p.parameter_name]=values[p.parameter_name];
- return (await app.predict(endpoint,args)).data;
+const API='https://generativelanguage.googleapis.com/v1beta/';
+const FORMAT=`Você é um modelador 3D profissional que trabalha como no Blender, montando o modelo com peças. Responda somente um JSON:
+{"name":"nome curto","parts":[{"n":"nome","s":"forma","d":[],"pts":[],"p":[x,y,z],"r":[graus x,y,z],"k":[escala x,y,z],"c":"#rrggbb","m":"matte|gloss|metal|glass|glow","mirror":false}]}
+Eixos: Y para cima, a frente olha para +Z, chão em y=0, altura total perto de 2.
+Formas (centradas na origem antes de r e p):
+sphere d=[raio], use k para elipsoides
+box d=[largura,altura,profundidade,raio_da_borda]
+cylinder d=[raio_topo,raio_base,altura], topo 0 vira cone
+capsule d=[raio,comprimento_reto]
+torus d=[raio,espessura,arco_graus], no plano XY
+lathe pts=[[raio,y],...] de baixo para cima
+tube pts=[[x,y,z],...] d=[raio_inicial,raio_final]
+extrude pts=[[x,y],...] d=[espessura,chanfro]
+mirror=true cria a cópia espelhada em X (modele só o lado +X).
+Regras: de 40 a 120 peças; todas se encostam ou se sobrepõem; capriche na silhueta, nas proporções, no rosto, nas mãos e nos detalhes; pense também nas costas do modelo; use lathe, tube e extrude nas formas orgânicas.`;
+async function request(path,key,body){
+ const r=await fetch(API+path,{method:body?'POST':'GET',headers:{'x-goog-api-key':key,'Content-Type':'application/json'},body:body&&JSON.stringify(body)});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok){const e=new Error(j.error&&j.error.message||'erro '+r.status);e.status=r.status;throw e}
+ return j;
 }
-function find(x,re){
- if(!x||typeof x!=='object')return null;
- if(typeof x.url==='string'&&re.test(x.url))return x.url;
- for(const v of Object.values(x)){const r=find(v,re);if(r)return r}
- return null;
+async function models(key){
+ const j=await request('models?pageSize=200',key);
+ const ver=n=>parseFloat((n.match(/gemini-(\d+(\.\d+)?)/)||[])[1])||0;
+ return j.models.filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')&&/gemini-[\d.]+-flash/.test(m.name)&&!/image|tts|live|audio|embed|robotics|computer/.test(m.name))
+  .map(m=>m.name).sort((a,b)=>/lite/.test(a)-/lite/.test(b)||/preview|exp/.test(a)-/preview|exp/.test(b)||ver(b)-ver(a)).slice(0,6);
 }
-const quota=e=>/quota/i.test(e&&e.message||'');
-function explain(e){
- if(quota(e))return new Error('A cota grátis de hoje acabou. Ela volta em 24 horas. Uma chave grátis do Hugging Face aumenta a cota.');
- return new Error('O servidor não respondeu ('+((e&&e.message)||'sem detalhes')+'). Tente de novo em alguns minutos.');
+function parse(t){
+ const o=JSON.parse(t.slice(t.indexOf('{'),t.lastIndexOf('}')+1));
+ if(!Array.isArray(o.parts)||!o.parts.length)throw new Error('sem peças');
+ return o;
 }
-async function textToImage(prompt,token,say){
- say('Desenhando a referência…');
- try{
-  const d=await call(IMAGE,'/infer',{prompt:'single full body 3D asset of '+prompt+', centered, whole object visible, plain white background, studio lighting',seed:0,randomize_seed:true,width:768,height:768,num_inference_steps:4},token);
-  const url=find(d,/\.(png|jpe?g|webp)/i);
-  if(!url)throw new Error('sem imagem');
-  return await (await fetch(url)).blob();
- }catch(e){throw explain(e)}
-}
-async function imageTo3D(blob,{texture=false,token='',say=()=>{}}){
- say('Enviando para o gerador 3D…');
+async function model({key,prompt,image,current,style,say}){
+ let text=FORMAT+'\nEstilo: '+style+'\n';
+ if(current)text+='Modelo atual: '+JSON.stringify(current)+'\nFaça este ajuste e devolva o modelo completo: '+prompt;
+ else if(image)text+='Recrie em 3D o personagem ou objeto principal da imagem, fiel às formas, proporções e cores. Ignore o fundo. '+(prompt?'Pedido: '+prompt:'');
+ else text+='Crie: '+prompt;
+ const parts=[{text}];
+ if(image&&!current)parts.push({inline_data:{mime_type:image.type,data:image.data}});
  let last;
- for(const space of SHAPE){
-  try{
-   say('Modelando em 3D. Pode levar alguns minutos…');
-   const d=await call(space,texture?'/generation_all':'/shape_generation',{image:lib.handle_file(blob),steps:30,guidance_scale:5,seed:1234,randomize_seed:true,octree_resolution:256,check_box_rembg:true,num_chunks:8000},token);
-   const files=[];(function walk(x){if(!x||typeof x!=='object')return;if(typeof x.url==='string'&&/\.glb/i.test(x.url))files.push(x.url);else Object.values(x).forEach(walk)})(d);
-   if(!files.length)throw new Error('sem arquivo 3D');
-   return files[files.length-1];
-  }catch(e){last=e;if(quota(e))break}
- }
- throw explain(last);
+ try{
+  for(const name of await models(key)){
+   say('Modelando…');
+   try{
+    const j=await request(name+':generateContent',key,{contents:[{role:'user',parts}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:32000}});
+    return parse(j.candidates[0].content.parts.filter(p=>p.text&&!p.thought).map(p=>p.text).join(''));
+   }catch(e){last=e;if([400,401,403].includes(e.status))break}
+  }
+ }catch(e){last=e}
+ const s=last&&last.status;
+ if(s===400||s===401||s===403)throw new Error('O Google recusou a chave: '+last.message);
+ if(s===429)throw new Error('Limite grátis atingido. Espere um pouco e tente de novo.');
+ throw new Error('Não deu certo: '+(last?last.message:'nenhum modelo disponível'));
 }
-window.LotusAI={
- generators:[
-  {name:'Hunyuan3D 2',url:'https://tencent-hunyuan3d-2.hf.space'},
-  {name:'Hunyuan3D 2.1',url:'https://tencent-hunyuan3d-2-1.hf.space'},
-  {name:'TRELLIS',url:'https://trellis-community-trellis.hf.space'}
- ],
- async create({blob,prompt,texture,token,say}){
-  lib=lib||await import(LIB);
-  if(!blob)blob=await textToImage(prompt,token,say);
-  return imageTo3D(blob,{texture,token,say});
- }
-};
+window.LotusAI={version:6,model};
 window.dispatchEvent(new Event('lotus-ai'));
 })();
