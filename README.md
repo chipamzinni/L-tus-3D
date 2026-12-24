@@ -1,4 +1,3 @@
-/* Lótus Engine 2: usa geradores 3D gratuitos do Hugging Face (há cota diária). */
 (()=>{
 'use strict';
 const LIB='https://cdn.jsdelivr.net/npm/@gradio/client@1/+esm';
@@ -50,6 +49,11 @@ async function imageTo3D(blob,{texture=false,token='',say=()=>{}}){
  throw explain(last);
 }
 window.LotusAI={
+ generators:[
+  {name:'Hunyuan3D 2',url:'https://tencent-hunyuan3d-2.hf.space'},
+  {name:'Hunyuan3D 2.1',url:'https://tencent-hunyuan3d-2-1.hf.space'},
+  {name:'TRELLIS',url:'https://trellis-community-trellis.hf.space'}
+ ],
  async create({blob,prompt,texture,token,say}){
   lib=lib||await import(LIB);
   if(!blob)blob=await textToImage(prompt,token,say);
