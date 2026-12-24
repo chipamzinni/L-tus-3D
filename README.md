@@ -16,14 +16,7 @@ mirror=true cria a cópia espelhada em X (modele só o lado +X).
 Regras: {N} peças; todas se encostam ou se sobrepõem; capriche na silhueta, nas proporções, no rosto, nas mãos e nos detalhes; pense também nas costas do modelo; use lathe, tube e extrude nas formas orgânicas.`;
 const PROVIDERS=[
  {id:'gemini',name:'Gemini (tem plano grátis)',type:'gemini',url:'https://generativelanguage.googleapis.com/v1beta',keys:'https://aistudio.google.com/apikey'},
- {id:'openrouter',name:'OpenRouter (várias IAs)',type:'openai',url:'https://openrouter.ai/api/v1',keys:'https://openrouter.ai/keys'},
- {id:'groq',name:'Groq',type:'openai',url:'https://api.groq.com/openai/v1',keys:'https://console.groq.com/keys'},
- {id:'openai',name:'ChatGPT (pago)',type:'openai',url:'https://api.openai.com/v1',keys:'https://platform.openai.com/api-keys'},
- {id:'claude',name:'Claude (pago)',type:'claude',url:'https://api.anthropic.com/v1',keys:'https://console.anthropic.com/settings/keys'},
- {id:'grok',name:'Grok (pago)',type:'openai',url:'https://api.x.ai/v1',keys:'https://console.x.ai'},
- {id:'deepseek',name:'DeepSeek (pago, só texto)',type:'openai',url:'https://api.deepseek.com/v1',keys:'https://platform.deepseek.com/api_keys'},
- {id:'mistral',name:'Mistral',type:'openai',url:'https://api.mistral.ai/v1',keys:'https://console.mistral.ai/api-keys'},
- {id:'custom',name:'Outra (compatível com OpenAI)',type:'openai',url:'',keys:''}
+ {id:'openrouter',name:'OpenRouter (várias IAs)',type:'openai',url:'https://openrouter.ai/api/v1',keys:'https://openrouter.ai/keys'}
 ];
 async function request(p,path,key,body){
  const headers={'Content-Type':'application/json'};
@@ -100,6 +93,36 @@ async function model({provider:id,key,url,name,fast,prompt,image,current,style})
  if([401,403].includes(last.status))throw new Error('Chave recusada: '+last.message);
  throw new Error(last.message);
 }
-window.LotusAI={version:7,providers:PROVIDERS,models,model};
+function merge(spec,c){
+ const parts=spec.parts.slice(),ok=x=>x&&typeof x.s==='string';
+ let n=0;
+ (c.replace||[]).forEach(r=>{if(r&&parts[r.i]&&ok(r.part)){parts[r.i]=r.part;n++}});
+ const drop=new Set((c.remove||[]).filter(i=>parts[i]));
+ if(drop.size>spec.parts.length*.2)drop.clear();
+ const add=(c.add||[]).filter(ok).slice(0,60);
+ if(!(n+drop.size+add.length))throw new Error('sem melhorias');
+ return {name:spec.name,parts:parts.filter((x,i)=>!drop.has(i)).concat(add)};
+}
+async function freeModels(key,vision){
+ const j=await request(PROVIDERS[1],'/models',key);
+ const sees=m=>((m.architecture&&m.architecture.input_modalities)||[]).includes('image');
+ return (j.data||[]).filter(m=>m.id.endsWith(':free')&&!/embed|guard|audio|safety|rerank/i.test(m.id))
+  .sort((a,b)=>(vision?sees(b)-sees(a):0)||(b.context_length||0)-(a.context_length||0)).map(m=>({id:m.id,vision:sees(m)}));
+}
+const limit=(p,ms)=>Promise.race([p,new Promise((_,no)=>setTimeout(()=>no(new Error('demorou demais')),ms))]);
+async function improve({key,spec,prompt,image,style}){
+ const list=await freeModels(key,!!image);
+ const text=FORMAT.replace('{N}','várias')+'\nEstilo: '+style+'\nVocê agora é o revisor. O modelo abaixo foi feito por outra IA'+(image?', a partir da imagem anexada':'')+(prompt?'. Pedido do usuário: '+prompt:'')+
+  '.\nMelhore proporções, peças soltas, cores, rosto, mãos, costas e detalhes. NÃO devolva o modelo inteiro. Devolva somente o JSON {"replace":[{"i":indice,"part":{peça}}],"add":[{peça}],"remove":[indices]}.\nPeças, com índice começando em 0:\n'+JSON.stringify(spec.parts.map((p,i)=>({i,...p})));
+ let last=new Error('nenhum modelo grátis disponível');
+ for(const m of list.slice(0,3)){
+  try{
+   const t=await limit(send(PROVIDERS[1],key,m.id,text,m.vision?image:null),150000);
+   return {spec:merge(spec,JSON.parse(t.slice(t.indexOf('{'),t.lastIndexOf('}')+1))),by:m.id};
+  }catch(x){last=x;if([401,403].includes(x.status))break}
+ }
+ throw last;
+}
+window.LotusAI={version:8,create:o=>model({...o,provider:'gemini'}),improve};
 window.dispatchEvent(new Event('lotus-ai'));
 })();
